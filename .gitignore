@@ -1,0 +1,6 @@
+firmware/thalattu/arduino_secrets.h
+test/test_logic
+swings.svg
+__pycache__/
+*.csv
+.DS_Store
