@@ -5,13 +5,16 @@
 //   IDLE   motor slack, listening.
 //   WATCH  a parent is rocking: record swing + crying, learn if the baby settled faster than before.
 //   HELP   baby upset and a pattern is learned: rock the parent's way, wind down when calm.
-//   WAIT   cool-down after a stop, a safety trip or an alert. Motor slack.
+//   WAIT   cool-down after power-up, a stop, a safety trip or an alert. Motor slack.
+//   FAULT  the motion sensor or the watchdog failed. Motor slack until the cradle is restarted.
 // A parent pushing the cradle, or touching the stop pad, always makes the motor go slack.
 
 #include <Adafruit_LSM6DSOX.h>
 #include <Arduino_LED_Matrix.h>
 #include <EEPROM.h>
+#include <FspTimer.h>
 #include <OPAMP.h>
+#include <WDT.h>
 #include <WiFiS3.h>
 
 #include "arduino_secrets.h"  // copy arduino_secrets.example.h to arduino_secrets.h and fill it in
@@ -25,6 +28,7 @@ const int MIC_PIN = A3;
 // Stop pad: touch module (e.g. TTP223 set to active-low) or a button to GND.
 const int STOP_PIN = 2;
 // BTS7960 motor driver. Enable LOW = outputs off = motor freewheels (slack).
+// Fit a 10k resistor from MOTOR_EN to GND: the pin floats while the board resets.
 const int MOTOR_RPWM = 5, MOTOR_LPWM = 6, MOTOR_EN = 7;
 // Which gyro axis the cradle swings around (0=x, 1=y, 2=z). Find it with tools/compare_swings.py.
 const int SWING_AXIS = 0;
@@ -36,23 +40,32 @@ const int CALM_CYCLES = 8;                // calm for this many swings = settled
 const float PUMP_GAIN = 1.5f;             // swing amplitude controller gain
 const float MAX_DUTY = 0.6f;              // never drive the motor above 60 %
 const uint32_t UPSET_BEFORE_HELP_MS = 10000;   // let a parent respond first
-const uint32_t GIVE_UP_MS = 5UL * 60 * 1000;   // still crying after 5 min of rocking: call a parent
+const uint32_t GIVE_UP_MS = 5UL * 60 * 1000;   // still upset after 5 min of rocking: call a parent
+const uint32_t START_MS = 6000;           // the motor must get the cradle swinging within this time
+const uint32_t LOOP_MAX_MS = 250;         // motor off if loop() stalls this long while driving
+const uint32_t WATCHDOG_MS = 1000;        // board resets if the motor cut-off itself stops running
 const uint32_t WAIT_MS = 60UL * 1000;
 const uint32_t ALERT_WAIT_MS = 10UL * 60 * 1000;
 
-enum Mode { IDLE, WATCH, HELP, WAIT };
+enum Mode { IDLE, WATCH, HELP, WAIT, FAULT };
 
 Adafruit_LSM6DSOX imu;
 ArduinoLEDMatrix matrix;
 CycleDetector swing;
 Recorder recorder;
 Loudness loudness;
+CryHold cryHold;
+SensorWatch imuWatch;
+Hold hold;
 Pattern best;
+FspTimer cutoffTimer;
 
 Mode mode = IDLE;
 CryState cry = CALM;
 float cryDb = 0;
-uint32_t modeSinceMs = 0, upsetSinceMs = 0, waitMs = 0;
+uint32_t modeSinceMs = 0, upsetSinceMs = 0;
+volatile uint32_t loopMs = 0;
+volatile bool driving = false;
 int calmCycles = 0;
 
 // ---------- LED matrix faces (8 x 12) ----------
@@ -66,19 +79,40 @@ void showFace(CryState c, bool rocking) {
   if (rocking) face[0][0] = face[0][11] = 1;                                           // rocking marker
   matrix.renderBitmap(face, 8, 12);
 }
+void showFault() {  // a big X
+  memset(face, 0, sizeof face);
+  for (int i = 0; i < 8; i++) face[i][i + 2] = face[i][9 - i] = 1;
+  matrix.renderBitmap(face, 8, 12);
+}
 
 // ---------- Motor ----------
 void motorSlack() {
   digitalWrite(MOTOR_EN, LOW);
   analogWrite(MOTOR_RPWM, 0);
   analogWrite(MOTOR_LPWM, 0);
+  driving = false;
 }
 
 void motorDrive(float u) {  // u in -1..1
   int duty = (int)(fabsf(u) * MAX_DUTY * 255);
+  driving = true;
   digitalWrite(MOTOR_EN, HIGH);
   analogWrite(MOTOR_RPWM, u > 0 ? duty : 0);
   analogWrite(MOTOR_LPWM, u < 0 ? duty : 0);
+}
+
+// Timer interrupt, 20 times a second. If loop() hangs while driving, cut the motor and let the watchdog reset
+// the board. With the motor slack a slow loop() is fine: a Wi-Fi call can block for 10 s.
+void cutoff(timer_callback_args_t*) {
+  if (driving && millis() - loopMs > LOOP_MAX_MS) digitalWrite(MOTOR_EN, LOW);
+  else WDT.refresh();
+}
+
+bool startCutoff() {
+  uint8_t type;
+  int8_t channel = FspTimer::get_available_timer(type);
+  return channel >= 0 && cutoffTimer.begin(TIMER_MODE_PERIODIC, type, channel, 20.0f, 0.0f, cutoff) &&
+         cutoffTimer.setup_overflow_irq() && cutoffTimer.open() && cutoffTimer.start() && WDT.begin(WATCHDOG_MS);
 }
 
 // ---------- Sensing ----------
@@ -91,10 +125,16 @@ float micRms() {  // 128 back-to-back samples, DC removed
   return sqrtf(acc / 128);
 }
 
-float swingRate() {
+// Reads the swing rate. False if the IMU stopped answering or its readings froze.
+bool readSwing(float& rate, uint32_t now) {
+  Wire1.beginTransmission(LSM6DS_I2CADDR_DEFAULT);  // getEvent() reports success even with the cable out
+  if (Wire1.endTransmission() != 0) return false;
   sensors_event_t accel, gyro, temp;
   imu.getEvent(&accel, &gyro, &temp);
-  return SWING_AXIS == 0 ? gyro.gyro.x : SWING_AXIS == 1 ? gyro.gyro.y : gyro.gyro.z;
+  const float v[6] = {gyro.gyro.x, gyro.gyro.y, gyro.gyro.z,
+                      accel.acceleration.x, accel.acceleration.y, accel.acceleration.z};
+  rate = v[SWING_AXIS];
+  return imuWatch.alive(v, now);
 }
 
 // ---------- Alert (ntfy.sh-style HTTPS POST) ----------
@@ -121,6 +161,20 @@ void enter(Mode m, uint32_t now) {
   modeSinceMs = now;
   calmCycles = 0;
   if (m == WATCH) recorder.reset();
+  if (m == HELP) swing.reset();  // starts from rest: forget old knocks
+}
+
+void stopFor(uint32_t now, uint32_t ms) {
+  enter(WAIT, now);
+  hold.start(now, ms);
+}
+
+void fault(const char* why) {
+  enter(FAULT, millis());
+  Serial.println(why);
+  showFault();
+  sendAlert("Thalattu: the cradle switched its motor off because a safety check failed. "
+            "Rock by hand, check the motion sensor cable, then restart the cradle.");
 }
 
 // ---------- Setup / loop ----------
@@ -133,40 +187,51 @@ void setup() {
   OPAMP.begin(OPAMP_SPEED_HIGHSPEED);
   analogReadResolution(14);
   if (!imu.begin_I2C(LSM6DS_I2CADDR_DEFAULT, &Wire1)) {  // Qwiic connector is Wire1 on the R4 WiFi
-    Serial.println("IMU not found on Qwiic: motor stays off");
-    while (true) { motorSlack(); delay(1000); }
+    fault("IMU not found on Qwiic: motor stays off");
+    return;
+  }
+  if (!startCutoff()) {
+    fault("watchdog did not start: motor stays off");
+    return;
   }
   EEPROM.get(0, best);
   Serial.println(best.valid() ? "learned pattern loaded" : "no pattern yet: rock the baby by hand to teach me");
+  stopFor(millis(), WAIT_MS);  // so a board that keeps resetting cannot keep restarting the motor
 }
 
 void loop() {
+  if (mode == FAULT) { motorSlack(); delay(100); return; }
+
   uint32_t now = millis();
+  loopMs = now;
   bool stopTouched = digitalRead(STOP_PIN) == LOW;
 
-  cryDb = loudness.update(micRms());
-  cry = classifyCry(cryDb);
+  float rate;
+  if (!readSwing(rate, now)) { fault("IMU stopped responding: motor off"); return; }
+
+  cryDb = loudness.update(micRms(), now);
+  cry = cryHold.update(classifyCry(cryDb), now);
   if (cry == CALM) upsetSinceMs = now;
 
-  float rate = swingRate();
   bool cycleDone = swing.update(rate, now);
   if (cycleDone) calmCycles = (cry == CALM) ? calmCycles + 1 : 0;
 
-  if (stopTouched && mode != WAIT) { enter(WAIT, now); waitMs = WAIT_MS; }
+  if (stopTouched) stopFor(now, WAIT_MS);
 
   switch (mode) {
     case IDLE:
       if (cycleDone && swing.amplitude > MOVE_MIN) {
         enter(WATCH, now);
         recorder.add(swing.amplitude, swing.period, cry);
-      } else if (best.valid() && now - upsetSinceMs > UPSET_BEFORE_HELP_MS) {
+      } else if (best.valid() && now - upsetSinceMs > UPSET_BEFORE_HELP_MS &&
+                 now - modeSinceMs > UPSET_BEFORE_HELP_MS) {  // a parent who just let go may be lifting the baby
         enter(HELP, now);
       }
       break;
 
     case WATCH:
       if (cycleDone) recorder.add(swing.amplitude, swing.period, cry);
-      if (swing.stoppedFor(now, 3000)) {  // the parent stopped rocking: did we learn something better?
+      if (swing.stoppedFor(now, SWING_STOP_MS)) {  // the parent stopped rocking: did we learn something better?
         Pattern p;
         if (recorder.toPattern(p, CALM_CYCLES) && better(p, best)) {
           best = p;
@@ -175,20 +240,25 @@ void loop() {
           Serial.print(best.settleSec);
           Serial.println(" s");
         }
-        enter(IDLE, now);
+        enter(hold.over(now) ? IDLE : WAIT, now);
       }
       break;
 
     case HELP: {
       float target = targetAmplitude(best, cry, calmCycles);
-      float measured = swing.amplitude;
+      float measured = fmaxf(swing.amplitude, swing.peak);  // live peak: ease off within the swing, not one late
       if (target == 0) { enter(IDLE, now); break; }                       // wind-down finished
-      if (measured > MAX_AMPLITUDE * 1.1f) { enter(WAIT, now); waitMs = WAIT_MS; break; }  // safety trip
-      if (cycleDone && externalPush(measured, target)) { enter(WATCH, now); break; }       // a parent took over
-      if (now - modeSinceMs > GIVE_UP_MS && cry == CRYING) {
-        enter(WAIT, now);
-        waitMs = ALERT_WAIT_MS;
-        sendAlert("Thalattu: baby still crying after 5 minutes of rocking. Probably hungry or needs changing.");
+      if (fabsf(rate) > TRIP_AMPLITUDE) { stopFor(now, WAIT_MS); break; }  // safety trip, mid-swing
+      if (cycleDone && externalPush(measured, swing.previous, target)) { enter(WATCH, now); break; }  // a parent took over
+      if (now - modeSinceMs > START_MS && swing.stoppedFor(now, SWING_STOP_MS)) {  // driving, but not swinging
+        if (cry == CALM) { enter(IDLE, now); break; }                     // wound down to a standstill
+        stopFor(now, ALERT_WAIT_MS);
+        sendAlert("Thalattu: the cradle is blocked or someone is holding it, so the motor is off. Please check the baby.");
+        break;
+      }
+      if (now - modeSinceMs > GIVE_UP_MS && cry != CALM) {
+        stopFor(now, ALERT_WAIT_MS);
+        sendAlert("Thalattu: baby still upset after 5 minutes of rocking. Probably hungry or needs changing.");
         break;
       }
       motorDrive(motorCommand(rate, measured, target, PUMP_GAIN));
@@ -196,10 +266,11 @@ void loop() {
     }
 
     case WAIT:
-      if (stopTouched) modeSinceMs = now;
       if (cycleDone && swing.amplitude > MOVE_MIN) { enter(WATCH, now); break; }  // parents can still teach
-      if (now - modeSinceMs > waitMs) enter(IDLE, now);
+      if (hold.over(now)) enter(IDLE, now);
       break;
+
+    case FAULT: break;  // handled at the top of loop()
   }
 
   static uint32_t lastPrint = 0;

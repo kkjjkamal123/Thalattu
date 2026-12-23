@@ -1,5 +1,7 @@
 firmware/thalattu/arduino_secrets.h
 test/test_logic
+test/test_firmware
+test/sketch.inc
 swings.svg
 __pycache__/
 *.csv
